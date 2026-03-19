@@ -1,0 +1,27 @@
+[project]
+name = "signalx"
+version = "0.1.0"
+description = "Crypto Listing Intelligence - Real-time new listing alerts"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+    "parsel>=1.9.0",
+    "python-telegram-bot>=21.0",
+    "apscheduler>=3.10.0",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/signalx"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[project.scripts]
+signalx = "signalx.cli:main"
