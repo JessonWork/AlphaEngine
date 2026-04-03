@@ -1,0 +1,81 @@
+# Nightly / PR：主 CI；Python 测试依赖 job 内临时 Postgres（Storage / get_config 仅 PostgreSQL）。
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  baseline:
+    name: Baseline (pytest + api-ts + web + Playwright)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ae_ci
+          POSTGRES_PASSWORD: ae_ci
+          POSTGRES_DB: ae_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ae_ci -d ae_ci"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run scripts/ci.sh
+        env:
+          ALPHAENGINE_TEST_DATABASE_URL: postgresql://ae_ci:ae_ci@localhost:5432/ae_ci
+          DATABASE_URL: postgresql://ae_ci:ae_ci@localhost:5432/ae_ci
+        # pyproject 已默认 `-p no:postgresql`；此处仅传 pytest 安静模式
+        run: bash scripts/ci.sh -q
+
+  postgres-integration:
+    name: PostgreSQL (integration, @postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ae_ci
+          POSTGRES_PASSWORD: ae_ci
+          POSTGRES_DB: ae_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ae_ci -d ae_ci"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Integration tests (@postgres)
+        env:
+          ALPHAENGINE_TEST_DATABASE_URL: postgresql://ae_ci:ae_ci@localhost:5432/ae_ci
+          DATABASE_URL: postgresql://ae_ci:ae_ci@localhost:5432/ae_ci
+        run: uv run python -m pytest tests/integration -m postgres -v --tb=short

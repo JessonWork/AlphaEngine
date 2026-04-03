@@ -1,0 +1,5 @@
+{
+  "name": "@alphaflow/agent-runtime",
+  "private": true,
+  "description": "占位：Python Agent / Runtime 独立进程（演进中）"
+}

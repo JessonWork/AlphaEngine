@@ -1,0 +1,1663 @@
+openapi: 3.0.3
+info:
+  title: AlphaEngine TypeScript API Gateway
+  description: |
+    **双份镜像**（须字节一致；`./scripts/check-openapi-mirror.sh`）：`contracts/schemas/openapi-ts.yaml`、`.specify/specs/001-alphaflow-platform/contracts/openapi-ts.yaml`。
+
+    - `GET /health`：由 `services/api-ts` 实现；探测 Python **`/health`**，**`gateway_ok`** / **`ok`** / **`python_health`**（见 **`HealthGatewayTs`**）。
+    - `GET/POST /v1/*`：网关 **透传** 至 Python `core.api.api_server`（`uv run alphaengine-api`），
+      查询参数、请求体（POST JSON）、请求头、响应与 Python **一致**。
+    - `POST /auth/session`、`POST /auth/session/logout`：**G-02** BFF — HttpOnly Cookie `alphaengine_bff_session`；网关向 Python **注入** `X-API-Key`（密钥仅在 TS 进程）。须 `SIGNALX_TS_BROWSER_GATE_PASSWORD` + 网关 `SIGNALX_API_KEY`；跨域 SPA 须 `credentials` + `SIGNALX_TS_CORS_ORIGIN`。
+    - `POST /agent/invoke`：TS **透传**至 Python；stub：`search_signals`、`list_feature_definitions`、**`submit_backtest`**（同步跑内核，等同 `POST /v1/backtests`；须 API Key **或由 BFF Cookie 注入**）。
+    - Agent 每日轮次：Python 环境变量 `SIGNALX_AGENT_DAILY_LIMIT_PER_KEY`（UTC，按 API Key 指纹计数；0=不限制）。
+
+    - `GET /v1/signals`：可选查询 **`signal_id`**（ULID，即 `public_signal_id`）返回单条 **`item`**；否则返回列表 **`items`**。
+    - `GET /v1/signals/{source}/{row_id}`：`source` 为 `scored` 或 `engine`，与列表项 `UnifiedSignalItem` 同形。
+    - `POST/GET /v1/execution/intents…`：半自动 INTENT 状态机（T-060）；实盘仍受策略闸门锁闭。
+    - `GET /v1/strategies`、`GET /v1/strategies/{strategy_id}`：**F-04** 策略只读列表/单条。
+    - `GET /v1/backtests`、`POST /v1/backtests`、`GET /v1/backtests/{run_id}`：回测列表与提交/查询。
+    - `POST/GET /v1/harness/verification-traces`：P3.5 **H-2** 可审计留痕（Replay / Simulation / Risk Check）；可选 `SIGNALX_H1_REQUIRE_TRACE_ON_CONFIRM=1` 作确认前 H-1 门禁。
+
+    - **出站 Webhook**（`WEBHOOK_URL`）：由 Python 采集管道 **POST JSON** 至订阅方，**非**本网关路径；接收方可按 **`WebhookOutboundPayload`** / **`Webhook*`** 组件 Schema 校验。三类 `kind` 在 I2S 命中时均可含根级 **`intelligence_summary`**（与 **`IntelligenceSummary`** 同形）。
+
+    Python 端路径与查询参数对照：[python-v1-alignment.md](./python-v1-alignment.md)。
+  version: "0.1.14"
+
+servers:
+  - url: http://127.0.0.1:3000
+    description: 默认本地（`SIGNALX_TS_API_PORT` / `SIGNALX_TS_API_HOST`）
+
+tags:
+  - name: Gateway
+    description: TS 网关自有端点
+  - name: V1ReadProxy
+    description: 透传至 Python 只读 API（须鉴权）
+
+paths:
+  /health:
+    get:
+      tags: [Gateway]
+      summary: 网关健康检查（探测上游 Python /health）
+      description: |
+        **`gateway_ok`**：网关已成功处理请求（恒 `true`）。**`ok`**：全栈健康（上游可达、2xx、JSON 合法且上游 `ok !== false`）。
+        上游完整 JSON 在 **`python_health`**；失败见 **`python_health_error`**。
+      security: []
+      responses:
+        "200":
+          description: 正常（HTTP 始终 200；用 `ok` / `gateway_ok` 区分语义）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthGatewayTs"
+              example:
+                ok: true
+                gateway_ok: true
+                service: alphaengine-api-ts
+                layer: api+agent
+                python_api_base: http://127.0.0.1:8787
+                python_reachable: true
+                python_health:
+                  ok: true
+                  service: alphaengine
+                  db_ok: true
+                  source_health: {}
+                  source_health_schema: 1
+                  pipeline_exchange_round: null
+                  pipeline_chain_round: null
+
+  /auth/session:
+    post:
+      tags: [Gateway]
+      summary: 浏览器 BFF 登录（Set-Cookie）
+      description: |
+        成功时下发 **HttpOnly** `alphaengine_bff_session`；后续 `GET/POST /v1/*` 与 `POST /agent/invoke` 可无 `X-API-Key`。
+        未配置 `SIGNALX_TS_BROWSER_GATE_PASSWORD` 或网关未设置 `SIGNALX_API_KEY` 时返回 **503**。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password:
+                  type: string
+                  description: 与 `SIGNALX_TS_BROWSER_GATE_PASSWORD` 一致（≠ Python `SIGNALX_API_KEY`）
+      responses:
+        "200":
+          description: 已下发 Cookie
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503":
+          description: 功能未启用或网关缺 Key
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }
+                  detail: { type: string }
+
+  /auth/session/logout:
+    post:
+      tags: [Gateway]
+      summary: 清除 BFF 会话 Cookie
+      security: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+
+  /v1/announcements:
+    get:
+      tags: [V1ReadProxy]
+      summary: 公告列表或单条（透传）
+      parameters:
+        - $ref: "#/components/parameters/CursorAfterId"
+        - $ref: "#/components/parameters/Limit"
+        - name: url
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 非空时按公告 URL 精确查单条，返回 envelope item
+      responses:
+        "200":
+          description: JSON（`{"schema_version", "items"}` 或 `{"schema_version", "item"}`）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/V1EnvelopeOneOf"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/exchange_signals:
+    get:
+      tags: [V1ReadProxy]
+      summary: 交易所发射记录（透传）
+      parameters:
+        - $ref: "#/components/parameters/CursorAfterId"
+        - $ref: "#/components/parameters/Limit"
+        - name: announcement_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/V1EnvelopeOneOf"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/chain_signals:
+    get:
+      tags: [V1ReadProxy]
+      summary: 链上发射记录（透传）
+      parameters:
+        - $ref: "#/components/parameters/CursorAfterId"
+        - $ref: "#/components/parameters/Limit"
+        - name: scored_signal_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - name: signal_id
+          in: query
+          required: false
+          description: chain_signals.public_signal_id（发射行 ULID）；与 scored_signal_id 互斥
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/V1EnvelopeOneOf"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/scored_signals:
+    get:
+      tags: [V1ReadProxy]
+      summary: 打分信号（透传）
+      parameters:
+        - $ref: "#/components/parameters/CursorAfterId"
+        - $ref: "#/components/parameters/Limit"
+        - name: scored_signal_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - name: chain
+          in: query
+          required: false
+          schema: { type: string }
+        - name: token_address
+          in: query
+          required: false
+          schema: { type: string }
+        - name: address
+          in: query
+          required: false
+          schema: { type: string }
+          description: 与 token_address 等价
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/V1EnvelopeOneOf"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/engine_signals:
+    get:
+      tags: [V1ReadProxy]
+      summary: 引擎信号（透传）
+      parameters:
+        - $ref: "#/components/parameters/CursorAfterId"
+        - $ref: "#/components/parameters/Limit"
+        - name: engine_signal_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/V1EnvelopeOneOf"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/signals:
+    get:
+      tags: [V1ReadProxy]
+      summary: 机会流统一视图（scored + engine 合并，Python 聚合）
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - name: feed
+          in: query
+          schema:
+            type: string
+            enum: [all, chain, exchange]
+            default: all
+          description: all=合并；chain=链上快照；exchange=引擎/交易所域（与 `signal_id` 互斥）
+        - name: chain
+          in: query
+          required: false
+          schema: { type: string }
+          description: feed=all 或 chain 时过滤 scored_signals.chain（大小写不敏感精确匹配）
+        - name: signal_id
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 64
+          description: |
+            PRD-AlphaEngine §5 ULID（`scored_signals.public_signal_id` / `engine_signals.public_signal_id`）。
+            若提供：**忽略** `feed`/`limit`/`chain`，返回 `{schema_version, item}`（与路径单条同形）；先 scored 后 engine；404 无匹配。
+      responses:
+        "200":
+          description: |
+            无 `signal_id`：列表 `{schema_version, items}`。
+            有 `signal_id`：单条 `{schema_version, item}`（`UnifiedSignalItem`）。
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/V1EnvelopeOneOf"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/signals/{source}/{row_id}:
+    get:
+      tags: [V1ReadProxy]
+      summary: 机会流单条（与 GET /v1/signals 列表项同形；source=scored|engine）
+      parameters:
+        - name: source
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [scored, engine]
+          description: scored → scored_signals.id；engine → engine_signals.id
+        - name: row_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: envelope item = UnifiedSignalItem
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/UnifiedSignalItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/strategies:
+    get:
+      tags: [V1ReadProxy]
+      summary: 列出策略草稿（F-04；透传 Python）
+      parameters:
+        - name: owner_user_id
+          in: query
+          required: false
+          schema: { type: string }
+        - name: status
+          in: query
+          required: false
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, items]
+                properties:
+                  schema_version: { type: integer }
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/StrategyItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/strategies/{strategy_id}:
+    get:
+      tags: [V1ReadProxy]
+      summary: 按 strategy_id + version 取单条策略（F-04）
+      parameters:
+        - name: strategy_id
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/StrategyItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/backtests:
+    get:
+      tags: [V1ReadProxy]
+      summary: 列出回测运行（F-04；按 id 逆序）
+      parameters:
+        - name: strategy_id
+          in: query
+          required: false
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, items]
+                properties:
+                  schema_version: { type: integer }
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BacktestRunItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+    post:
+      tags: [V1ReadProxy]
+      summary: 提交回测（默认 OKX K 线 + 策略 DSL，失败则合成；透传 Python）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BacktestCreateRequest"
+      responses:
+        "200":
+          description: |
+            `{"schema_version","item"}`。成功时 `item.metrics` 含 `kernel`：
+            `okx_strategy_v1`（OKX 公开 K 线 + entry/exit DSL）或 `placeholder_synthetic_v1`（合成/回退）。
+            另含与内置注册表对齐的观测字段：`feature_manifest_builtin_hash`、`feature_manifest_matches_builtin`、
+            `feature_manifest_builtin_count`（见 `BacktestMetrics`）。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/BacktestRunItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/backtests/{run_id}:
+    get:
+      tags: [V1ReadProxy]
+      summary: 查询回测结果（透传）
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/BacktestRunItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+  /v1/execution/intents:
+    get:
+      tags: [V1ReadProxy]
+      summary: 列出 INTENT（F-05 只读；可选 user_id / state 过滤）
+      parameters:
+        - name: user_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: 仅返回该用户的 INTENT（与创建体 user_id 对齐）
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - draft
+              - risk_review
+              - approved
+              - execution_planned
+              - executing
+              - finished
+              - rejected
+              - canceled
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: envelope items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, items]
+                properties:
+                  schema_version: { type: integer }
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ExecutionIntentItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+    post:
+      tags: [V1ReadProxy]
+      summary: 创建半自动下单 INTENT（T-060）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecutionIntentCreate"
+      responses:
+        "200":
+          description: envelope item
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/ExecutionIntentItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/execution/intents/{intent_id}:
+    get:
+      tags: [V1ReadProxy]
+      summary: 查询 INTENT
+      parameters:
+        - name: intent_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/ExecutionIntentItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/execution/intents/{intent_id}/execution-plan:
+    get:
+      tags: [V1ReadProxy]
+      summary: 查询 INTENT 绑定执行计划（需已执行 mark_execution_planned）
+      parameters:
+        - name: intent_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/ExecutionPlanItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/execution/intents/{intent_id}/order-legs:
+    get:
+      tags: [V1ReadProxy]
+      summary: 列出 INTENT 子单腿（start_execution 后由执行计划生成；可空数组）
+      parameters:
+        - name: intent_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, items]
+                properties:
+                  schema_version: { type: integer }
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ExecutionOrderLegItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/execution/intents/{intent_id}/outcome:
+    get:
+      tags: [V1ReadProxy]
+      summary: 执行终局快照（finish_execution / abort_execution 后可用）
+      parameters:
+        - name: intent_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/ExecutionOutcomeItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/execution/intents/{intent_id}/transition:
+    post:
+      tags: [V1ReadProxy]
+      summary: INTENT 状态迁移
+      parameters:
+        - name: intent_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecutionIntentTransition"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/ExecutionIntentItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/harness/verification-traces:
+    post:
+      tags: [V1ReadProxy]
+      summary: 记录 Harness 验证留痕（H-2）
+      description: |
+        关联 `feature_manifest_hash`、策略 `strategy_id` / `strategy_version`、可选 `intent_id`。
+        `trace_kind`：replay | simulation | risk_check。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HarnessVerificationTraceCreate"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/HarnessVerificationTraceItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+    get:
+      tags: [V1ReadProxy]
+      summary: 列举 Harness 验证留痕
+      parameters:
+        - name: intent_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, items]
+                properties:
+                  schema_version: { type: integer }
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/HarnessVerificationTraceItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /v1/harness/verification-traces/{trace_id}:
+    get:
+      tags: [V1ReadProxy]
+      summary: 按 id 查询单条 Harness 留痕
+      parameters:
+        - name: trace_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, item]
+                properties:
+                  schema_version: { type: integer }
+                  item:
+                    $ref: "#/components/schemas/HarnessVerificationTraceItem"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+
+  /agent/invoke:
+    post:
+      tags: [Gateway]
+      summary: Agent 调用（透传 Python；T-050 stub）
+      description: |
+        请求体与响应与 Python `POST /agent/invoke` 一致。须 `Authorization: Bearer` 或 `X-API-Key`（与 `/v1/*` 相同）。
+        支持 `mode: stub`（单工具）与 `mode: chat`（多轮 + 平台工具，须非空 `messages` 且最后一条有效 turns 为用户）。
+        `chat` 单次请求 `messages` 长度上限为 48（与 `tool_results` 内省字段见响应 `audit`）。
+        配置 `SIGNALX_AGENT_DAILY_LIMIT_PER_KEY>0` 时，超额返回 429（`Retry-After: 86400`）。
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentInvokeRequest"
+      responses:
+        "200":
+          description: stub 成功（含 `tool_results`）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentInvokeResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422":
+          description: 请求体验证失败（FastAPI）
+          content:
+            application/json:
+              schema:
+                type: object
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ApiKeyNotConfigured" }
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    CursorAfterId:
+      name: after_id
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+
+  schemas:
+    HealthGatewayTs:
+      type: object
+      required: [ok, gateway_ok, service, layer, python_api_base, python_reachable]
+      properties:
+        ok:
+          type: boolean
+          description: 全栈健康（含上游 Python `/health` 成功且其 `ok !== false`）
+        gateway_ok:
+          type: boolean
+          description: TS 网关已成功返回本响应，恒为 `true`
+        service: { type: string, example: alphaengine-api-ts }
+        layer: { type: string, example: api+agent }
+        python_api_base:
+          type: string
+          description: `SIGNALX_PYTHON_API_BASE` / `ALPHAENGINE_PYTHON_API_BASE` 解析后的上游根 URL
+        python_reachable:
+          type: boolean
+          description: 是否收到上游 HTTP 响应（含非 2xx）
+        python_health_error:
+          type: string
+          description: 连接失败、超时、非 JSON、或上游非 2xx 等
+        python_health:
+          type: object
+          additionalProperties: true
+          description: 上游 Python `/health` JSON 原文（`db_ok`、`source_health`、`pipeline_*_round` 等）
+
+    V1EnvelopeList:
+      type: object
+      required: [schema_version, items]
+      properties:
+        schema_version:
+          type: integer
+          description: 与 Python `API_SCHEMA_VERSION` 一致（当前为 1）
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+
+    V1EnvelopeItem:
+      type: object
+      required: [schema_version, item]
+      properties:
+        schema_version: { type: integer }
+        item:
+          type: object
+          additionalProperties: true
+
+    V1EnvelopeOneOf:
+      oneOf:
+        - $ref: "#/components/schemas/V1EnvelopeList"
+        - $ref: "#/components/schemas/V1EnvelopeItem"
+
+    AgentInvokeRequest:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: [stub, chat]
+          default: stub
+          description: |
+            `stub`：单工具直连（须 `tool`）。
+            `chat`：平台 Harness（OPENAI 多轮工具；须非空 `messages`）。
+        tool:
+          type: string
+          description: stub 必填；`search_signals` \| `list_feature_definitions` \| `submit_backtest`
+          example: search_signals
+        arguments:
+          type: object
+          additionalProperties: true
+          description: |
+            `search_signals`：`limit`（1～200）、`feed`（`all`|`chain`|`exchange`）、`chain`（可选）；
+            或 **`signal_id`**（ULID，与 **`GET /v1/signals?signal_id=`** 一致，返回 **`item`** envelope）。
+            `list_feature_definitions`：可留空对象。
+            `submit_backtest`：`strategy_id`、`strategy_version`（可选，默认 1）、`feature_manifest_hash`（长度与 `/v1/backtests` 一致）。
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: chat 必填（user/assistant 多轮）；stub 忽略
+        locale:
+          type: string
+          description: chat 时 system 语言提示（如 zh、en）
+          default: en
+
+    AgentToolResult:
+      type: object
+      required: [tool, ok, data]
+      properties:
+        tool: { type: string }
+        ok: { type: boolean }
+        data:
+          type: object
+          additionalProperties: true
+          description: |
+            `search_signals` 时为 `V1EnvelopeList`（`items`）或含 **`item`** 的单条 envelope（传 `signal_id` 时）；
+            `list_feature_definitions` 时为 `schema_version`+`feature_manifest_hash`+`items`+`count`；
+            `submit_backtest` 时为与 POST `/v1/backtests` 相同的 `{schema_version, item}`。
+
+    AgentInvokeResponse:
+      type: object
+      required: [schema_version, route, assistant, tool_results, audit]
+      properties:
+        schema_version: { type: integer }
+        route: { type: string, example: "tool:search_signals" }
+        assistant:
+          type: object
+          required: [role, content]
+          properties:
+            role: { type: string, enum: [assistant] }
+            content: { type: string }
+        tool_results:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentToolResult"
+        audit:
+          type: object
+          required: [agent_turn_id, mode, route, tool_results_count]
+          description: G-06 可关联审计（日志与同字段）；不含用户原文
+          properties:
+            agent_turn_id:
+              type: string
+              format: uuid
+              description: 单次 invoke 关联 id（结构化日志 `agent.invoke turn_id=`）
+            mode: { type: string, enum: [stub, chat] }
+            route: { type: string }
+            tool_results_count: { type: integer, minimum: 0 }
+            stub_tool:
+              type: string
+              description: stub 时工具名
+            chat_messages_received:
+              type: integer
+              minimum: 0
+              description: chat 时请求体中 `messages` 条数
+
+    ExecutionIntentCreate:
+      type: object
+      required: [user_id, exchange, symbol, side, quantity]
+      properties:
+        user_id: { type: string, minLength: 1 }
+        exchange: { type: string, minLength: 1 }
+        symbol: { type: string, minLength: 1 }
+        side: { type: string, enum: [buy, sell] }
+        quantity: { type: string, minLength: 1 }
+        risk_checks_passed:
+          type: array
+          items: { type: string }
+
+    ExecutionIntentTransition:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum:
+            - submit_for_confirm
+            - confirm
+            - cancel
+            - reject
+            - mark_execution_planned
+            - start_execution
+            - finish_execution
+            - abort_execution
+
+    ExecutionPlanItem:
+      type: object
+      description: 持久化执行计划 + 风控裁决快照
+      properties:
+        plan_id: { type: integer }
+        intent_id: { type: integer }
+        plan:
+          type: object
+          additionalProperties: true
+        risk_verdict:
+          type: object
+          additionalProperties: true
+        created_at: { type: string, nullable: true }
+        updated_at: { type: string, nullable: true }
+
+    ExecutionOrderLegItem:
+      type: object
+      description: 执行计划拆单后的本地子单腿（OMS 占位）
+      properties:
+        leg_id: { type: integer }
+        intent_id: { type: integer }
+        leg_index: { type: integer }
+        venue: { type: string }
+        order_type: { type: string }
+        size: { type: number }
+        price: { type: number, nullable: true }
+        state: { type: string }
+        external_order_id: { type: string, nullable: true }
+        meta:
+          type: object
+          additionalProperties: true
+        created_at: { type: string, nullable: true }
+        updated_at: { type: string, nullable: true }
+
+    ExecutionOutcomeItem:
+      type: object
+      description: 持久化终局摘要（Post-trade 占位）
+      properties:
+        intent_id: { type: integer }
+        outcome:
+          type: object
+          additionalProperties: true
+        created_at: { type: string, nullable: true }
+        updated_at: { type: string, nullable: true }
+
+    ExecutionIntentItem:
+      type: object
+      required:
+        - intent_id
+        - user_id
+        - exchange
+        - symbol
+        - side
+        - quantity
+        - state
+      properties:
+        intent_id: { type: integer }
+        user_id: { type: string }
+        exchange: { type: string }
+        symbol: { type: string }
+        side: { type: string }
+        quantity: { type: string }
+        state:
+          type: string
+          enum:
+            - draft
+            - risk_review
+            - approved
+            - execution_planned
+            - executing
+            - finished
+            - rejected
+            - canceled
+        risk_checks_passed:
+          type: array
+          items: { type: string }
+        error_message: { type: string, nullable: true }
+        confirmed_at: { type: string, nullable: true }
+        dry_run_submit:
+          type: object
+          nullable: true
+          description: |
+            纸面下单审计：`SIGNALX_INTENT_LOG_DRY_RUN_SUBMIT=1` 且本条已为 `approved` 时，由服务端写入。
+          properties:
+            order_id: { type: string }
+            ok: { type: boolean }
+            message: { type: string, nullable: true }
+            submitted_at: { type: string }
+          additionalProperties: true
+        created_at: { type: string, nullable: true }
+        updated_at: { type: string, nullable: true }
+
+    HarnessVerificationPayload:
+      type: object
+      description: |
+        H-2 持久化 JSON：**建议**字段（皆非强制）。`replay` / `simulation` 推荐带 `scenario_id`、`input_ref`；
+        `risk_check` 常含 `checks`（字符串数组）。可与任意自定义键并存。
+      additionalProperties: true
+      properties:
+        scenario_id:
+          type: string
+          description: 场景锚点（与创建体顶层 `scenario_id` 二选一或并存；顶层仅在 payload 缺省时写入）
+        input_ref:
+          type: string
+          description: 固定输入包 id / URI / 快照指针
+        case_version:
+          type: string
+          description: 场景或夹具版本
+        artifact_uri:
+          type: string
+          description: 审计用产物位置（只读引用）
+        notes:
+          type: string
+          description: 人读说明
+        checks:
+          type: array
+          items: { type: string }
+          description: risk_check 常用：已通过的检查项标签
+
+    HarnessVerificationTraceCreate:
+      type: object
+      description: |
+        若环境变量 **`SIGNALX_HARNESS_REQUIRE_INPUT_REF`** 开启，`trace_kind` 为 `replay` 或 `simulation` 时
+        归并后的 `payload` 须含非空 **`input_ref`**（见 `HarnessVerificationPayload`）。
+      required: [trace_kind, feature_manifest_hash, strategy_id]
+      properties:
+        trace_kind:
+          type: string
+          enum: [replay, simulation, risk_check]
+        feature_manifest_hash:
+          type: string
+          minLength: 8
+          maxLength: 256
+        strategy_id: { type: string, minLength: 1 }
+        strategy_version:
+          type: integer
+          minimum: 1
+          default: 1
+        intent_id:
+          type: integer
+          minimum: 1
+          nullable: true
+        scenario_id:
+          type: string
+          maxLength: 256
+          nullable: true
+          description: |
+            可选。若提供且 `payload` 中尚无 `scenario_id`，则写入 `payload.scenario_id`（Replay / Simulation 场景锚点）。
+        input_ref:
+          type: string
+          maxLength: 512
+          nullable: true
+          description: 同 `HarnessVerificationPayload.input_ref`；仅当 payload 未含 `input_ref` 时写入
+        case_version:
+          type: string
+          maxLength: 128
+          nullable: true
+        artifact_uri:
+          type: string
+          maxLength: 512
+          nullable: true
+        notes:
+          type: string
+          maxLength: 4000
+          nullable: true
+        payload:
+          allOf:
+            - $ref: "#/components/schemas/HarnessVerificationPayload"
+
+    HarnessVerificationTraceItem:
+      type: object
+      required:
+        - trace_id
+        - trace_kind
+        - feature_manifest_hash
+        - strategy_id
+        - strategy_version
+        - payload
+      properties:
+        trace_id: { type: integer }
+        trace_kind:
+          type: string
+          enum: [replay, simulation, risk_check]
+        intent_id: { type: integer, nullable: true }
+        feature_manifest_hash: { type: string }
+        strategy_id: { type: string }
+        strategy_version: { type: integer }
+        payload:
+          allOf:
+            - $ref: "#/components/schemas/HarnessVerificationPayload"
+        created_at: { type: string, nullable: true }
+
+    StrategyItem:
+      type: object
+      description: 策略表行（`strategies`）；F-04 只读列表/单条。
+      required:
+        - strategy_id
+        - version
+        - status
+        - entry_expr
+        - exit_expr
+        - position_size
+      properties:
+        strategy_id: { type: string }
+        version: { type: integer, minimum: 1 }
+        status: { type: string }
+        entry_expr: { type: string }
+        exit_expr: { type: string }
+        position_size: { type: string }
+        owner_user_id: { type: string, nullable: true }
+        created_at: { type: string, nullable: true }
+
+    BacktestCreateRequest:
+      type: object
+      required: [strategy_id, feature_manifest_hash]
+      properties:
+        strategy_id:
+          type: string
+          minLength: 1
+        strategy_version:
+          type: integer
+          minimum: 1
+          default: 1
+        feature_manifest_hash:
+          type: string
+          minLength: 8
+          maxLength: 256
+
+    BacktestMetrics:
+      type: object
+      description: |
+        成功回测写入的指标（实现：`core.analysis.backtest.placeholder_kernel`）。
+        `kernel` 区分计算路径；OKX 路径下常含 `inst_id`、`bar`、`api_base` 等附加字段。
+      required:
+        - roi
+        - sharpe
+        - max_drawdown
+        - win_rate
+        - n_periods
+        - kernel
+      properties:
+        roi: { type: number, description: 总收益（净值比 - 1） }
+        sharpe: { type: number, description: 按周期收益估算的 Sharpe（年化因子 √252） }
+        max_drawdown: { type: number, description: 净值曲线最大回撤 [0,1] }
+        win_rate: { type: number, description: 正收益周期占比 [0,1] }
+        n_periods: { type: integer, minimum: 1, description: 收益序列长度 }
+        kernel:
+          type: string
+          enum: [okx_strategy_v1, placeholder_synthetic_v1]
+          description: |
+            `okx_strategy_v1`：OKX 公开 `market/candles` + 策略 entry/exit DSL；
+            `placeholder_synthetic_v1`：`SIGNALX_BACKTEST_USE_OKX=0`、无网络或 OKX 失败时的确定性合成。
+        inst_id: { type: string, description: OKX 品种（仅 okx_strategy_v1） }
+        bar: { type: string, description: K 线周期，如 1D（仅 okx_strategy_v1） }
+        api_base: { type: string, description: 实际请求的公开 API base（仅 okx_strategy_v1） }
+        strategy_id: { type: string, description: 回测冗余字段（okx_strategy_v1） }
+        strategy_version: { type: integer, description: 回测冗余字段（okx_strategy_v1） }
+        feature_manifest_hash_prefix: { type: string, description: manifest 前缀（okx_strategy_v1） }
+        position_transitions: { type: integer, minimum: 0, description: 开/平仓切换次数（okx_strategy_v1） }
+        equity_curve_len: { type: integer, minimum: 2, description: 净值曲线点数（okx_strategy_v1） }
+        feature_manifest_builtin_hash:
+          type: string
+          description: 内置 `BUILTIN_FEATURE_DEFINITIONS` 的 manifest SHA256（hex）；与 Agent `list_feature_definitions` 同源
+        feature_manifest_matches_builtin:
+          type: boolean
+          description: 本次运行的请求体 `feature_manifest_hash` 是否与内置表完全一致（观测用，非硬门禁）
+        feature_manifest_builtin_count:
+          type: integer
+          minimum: 0
+          description: 内置特征条数
+      additionalProperties: true
+
+    BacktestRunItem:
+      type: object
+      properties:
+        id: { type: integer }
+        strategy_id: { type: string }
+        strategy_version: { type: integer }
+        feature_manifest_hash: { type: string }
+        status:
+          type: string
+          enum: [queued, running, succeeded, failed]
+        metrics:
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/BacktestMetrics"
+        error:
+          type: string
+          nullable: true
+        created_at: { type: string, nullable: true }
+        finished_at: { type: string, nullable: true }
+
+    IntelligenceSummary:
+      type: object
+      description: |
+        002：当库行带 `intelligence_assessment_id` 时，`UnifiedSignalItem` 可嵌套此块（局势/多源一致性子集；
+        **不含**收益承诺或操作建议文案）。
+        出站 Webhook（`exchange_announcement` / `chain_signal` / `engine_fusion`）根级 **`intelligence_summary`** 亦用此形。
+      required:
+        - intelligence_assessment_id
+        - source_agreement
+        - confidence
+      properties:
+        intelligence_assessment_id: { type: integer }
+        public_assessment_id: { type: string, nullable: true }
+        source_agreement:
+          type: string
+          description: aligned | partial | conflict | single_source | unknown 等
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        subject_type: { type: string }
+        assessment_kind: { type: string }
+        fact_refs:
+          type: array
+          items: { type: string }
+
+    WebhookOutboundPayload:
+      oneOf:
+        - $ref: "#/components/schemas/WebhookExchangeAnnouncement"
+        - $ref: "#/components/schemas/WebhookChainSignal"
+        - $ref: "#/components/schemas/WebhookEngineFusion"
+      discriminator:
+        propertyName: kind
+
+    WebhookExchangeAnnouncement:
+      type: object
+      description: |
+        Python `exchange_announcement_payload`。**POST** 至 `WEBHOOK_URL`；可选 HMAC 头 `X-AlphaEngine-Signature`。
+      required:
+        - schema_version
+        - kind
+        - exchange
+        - event_type
+        - url
+        - published_at
+        - raw_title
+        - emitted_at
+      properties:
+        schema_version: { type: integer, enum: [1] }
+        kind: { type: string, enum: [exchange_announcement] }
+        exchange: { type: string }
+        event_type: { type: string }
+        url: { type: string }
+        published_at: { type: string }
+        raw_title: { type: string }
+        token: { type: string, nullable: true }
+        symbol: { type: string, nullable: true }
+        contract_type: { type: string, nullable: true }
+        effective_at: { type: string, nullable: true }
+        emitted_at: { type: string }
+        priority_tier: { type: string, nullable: true, description: S/A/B/C }
+        signal_id: { type: integer, nullable: true }
+        public_signal_id: { type: string, nullable: true }
+        engine_signal:
+          type: object
+          additionalProperties: true
+        intelligence_summary:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/IntelligenceSummary"
+
+    WebhookChainSignal:
+      type: object
+      description: |
+        Python `scored_signal_payload`（`kind`=chain_signal）。在即时推送或静默窗记账后 POST。
+      required:
+        - schema_version
+        - kind
+        - token_address
+        - chain
+        - symbol
+        - tier
+        - total_score
+        - chain_score
+        - x_score
+        - exchange_score
+        - on_main_exchanges
+        - on_secondary_exchanges
+        - scored_at
+        - emitted_at
+      properties:
+        schema_version: { type: integer, enum: [1] }
+        kind: { type: string, enum: [chain_signal] }
+        token_address: { type: string }
+        chain: { type: string }
+        symbol: { type: string }
+        tier: { type: string }
+        total_score: { type: number }
+        chain_score: { type: number }
+        x_score: { type: number }
+        exchange_score: { type: number }
+        on_main_exchanges: { type: boolean }
+        on_secondary_exchanges: { type: boolean }
+        dex_url: { type: string, nullable: true }
+        scored_at: { type: string }
+        chain_signal:
+          nullable: true
+          type: object
+          additionalProperties: true
+        x_signal:
+          nullable: true
+          type: object
+          additionalProperties: true
+        emitted_at: { type: string }
+        signal_id: { type: integer, nullable: true, description: chain_signals.id }
+        scored_signal_id: { type: integer, nullable: true }
+        public_signal_id: { type: string, nullable: true, description: scored_signals.public_signal_id 快照 }
+        chain_public_signal_id:
+          type: string
+          nullable: true
+          description: chain_signals.public_signal_id 发射行
+        intelligence_summary:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/IntelligenceSummary"
+
+    WebhookEngineFusion:
+      type: object
+      description: |
+        Python `engine_fusion_payload`。`FUSED_LISTING_ONCHAIN` 写入 `engine_signals` 后 POST；摘要与 listing 侧 `intelligence_assessment_id` 对齐（若有）。
+      required:
+        - schema_version
+        - kind
+        - emitted_at
+      properties:
+        schema_version: { type: integer, enum: [1] }
+        kind: { type: string, enum: [engine_fusion] }
+        engine_signal_id: { type: integer, nullable: true }
+        signal_key: { type: string, nullable: true }
+        fusion_kind: { type: string, nullable: true, description: 如 FUSED_LISTING_ONCHAIN }
+        score: { type: number, nullable: true }
+        severity_tier: { type: string, nullable: true }
+        symbol: { type: string, nullable: true }
+        exchange_listing_engine_id: { type: integer, nullable: true }
+        scored_signal_id: { type: integer, nullable: true }
+        public_signal_id: { type: string, nullable: true }
+        emitted_at: { type: string }
+        intelligence_summary:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/IntelligenceSummary"
+
+    UnifiedSignalItem:
+      type: object
+      description: |
+        GET /v1/signals 单条。**M-SIG**：与 PRD-AlphaEngine.md §5 对齐的可选契约字段
+        （`signal_id`、`contract_schema_version`、`type`、`confidence`、`features`、`provenance` 等）与
+        原有 `signal_ref`（`scored:id` / `engine:id`，行内指针）与 `signal_id`（ULID）并存；
+        `listing_flow`=链上快照，`listing_event`=上所离散事件。
+        **002**：若行已关联情报评估，可额外出现 **`intelligence_summary`**。
+      required:
+        - signal_ref
+        - surface_type
+        - feed
+        - title
+        - evidence
+        - row_id
+        - source_table
+      properties:
+        signal_id:
+          type: string
+          description: PRD §5 全局 ULID（列 `public_signal_id`）；迁移前无列时回退 `scored:id` / `engine:id`
+          example: "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        contract_schema_version:
+          type: integer
+          description: Signal 契约版本（PRD §5 `schema_version` 工程名）
+        type:
+          type: string
+          enum: [listing_flow, listing_event]
+        asset_id:
+          type: string
+          nullable: true
+          description: 代币合约地址或 symbol（与 `dim_asset` 对齐的占位）
+        direction:
+          type: string
+          enum: [neutral, long, short]
+          description: 情报线默认 neutral
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: 由 0–100 分归一（total_score 或 engine score）
+        horizon:
+          type: string
+          description: 如 24h（flow）或 immediate（event）
+        risk_level:
+          type: string
+          enum: [low, medium, high]
+        features:
+          type: array
+          description: PRD §5 {name, version, value}[]
+          items:
+            type: object
+            required: [name, version, value]
+            properties:
+              name: { type: string }
+              version: { type: string }
+              value: {}
+        valid_from:
+          type: string
+          nullable: true
+          description: ISO8601；链上多为 scored_at
+        valid_to:
+          type: string
+          nullable: true
+          description: |
+            ISO8601 失效上界；`listing_flow` 默认 `valid_from` + 24h（与 `horizon=24h` 对齐），不可解析则为 null；
+            `listing_event`（immediate）默认为 null。
+        provenance:
+          type: object
+          description: 特征血缘子集（manifest / pipeline_segment）
+          additionalProperties: true
+        signal_ref: { type: string, example: "scored:42" }
+        surface_type:
+          type: string
+          enum: [flow, event]
+        feed:
+          type: string
+          enum: [chain, exchange]
+        chain: { type: string, nullable: true }
+        symbol: { type: string, nullable: true }
+        tier: { type: string, nullable: true }
+        kind: { type: string, nullable: true }
+        title: { type: string }
+        evidence:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        row_id: { type: integer }
+        source_table:
+          type: string
+          enum: [scored_signals, engine_signals]
+        intelligence_summary:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/IntelligenceSummary"
+
+  responses:
+    BadRequest:
+      description: 查询参数非法
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              detail: { type: string }
+    Unauthorized:
+      description: 未授权或 Key 无效
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              detail: { type: string }
+    NotFound:
+      description: 单条查询无结果
+    RateLimited:
+      description: 限流
+      headers:
+        Retry-After:
+          schema: { type: string }
+    ApiKeyNotConfigured:
+      description: 服务端未配置 `SIGNALX_API_KEY` / `SIGNALX_API_KEYS`
+
+security:
+  - ApiKeyAuth: []
+  - BearerAuth: []

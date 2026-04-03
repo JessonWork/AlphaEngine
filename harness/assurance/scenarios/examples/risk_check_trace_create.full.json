@@ -1,0 +1,11 @@
+{
+  "trace_kind": "risk_check",
+  "feature_manifest_hash": "abcdabcdabcdabcdabcdabcdabcdabcd",
+  "strategy_id": "listing_risk_demo",
+  "strategy_version": 1,
+  "scenario_id": "scn_listing_spread_gate",
+  "payload": {
+    "checks": ["spread_ok", "depth_ok"],
+    "notes": "可与 POST /v1/harness/verification-traces 原样提交。"
+  }
+}

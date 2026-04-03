@@ -1,0 +1,43 @@
+# Environment & secrets
+.env
+.env.local
+*.env
+
+# Data
+data/
+*.db
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Tooling / OS
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.DS_Store
+*.swp
+*.swo
+
+# IDE
+.idea/
+.vscode/
+
+# Node (TS API gateway)
+node_modules/
+services/api-ts/dist/
+
+apps/web/node_modules/
+apps/web/dist/
+apps/web/test-results/
+apps/web/playwright-report/
+
+# TypeScript
+*.tsbuildinfo

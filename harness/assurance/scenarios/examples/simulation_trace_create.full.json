@@ -1,0 +1,12 @@
+{
+  "trace_kind": "simulation",
+  "feature_manifest_hash": "abcdabcdabcdabcdabcdabcdabcdabcd",
+  "strategy_id": "listing_sim_demo",
+  "strategy_version": 1,
+  "payload": {
+    "scenario_id": "sim_listing_flow_eth_dry_run",
+    "input_ref": "harness/assurance/scenarios/examples/simulation_listing_flow.min.json",
+    "case_version": "1",
+    "notes": "可与 POST /v1/harness/verification-traces 原样提交；path 相对于仓库根。"
+  }
+}

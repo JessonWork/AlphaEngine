@@ -1,0 +1,12 @@
+{
+  "description": "Smart Money 地址库 - 复制为 smart_money_addresses.json 并填入真实地址",
+  "version": "1",
+  "addresses": [
+    {
+      "address": "0x0000000000000000000000000000000000000000",
+      "chain": "eth",
+      "tier": "alpha",
+      "note": "示例地址，请替换为真实 Smart Money 地址"
+    }
+  ]
+}

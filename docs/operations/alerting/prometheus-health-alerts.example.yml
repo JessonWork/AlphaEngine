@@ -1,0 +1,65 @@
+# Prometheus 告警规则示例（G-04 / M1）
+# 假设已通过 scripts/health_export_prom_metrics.py + node_exporter textfile
+# 将指标暴露为 alphaengine_health_*（见 docs/operations/alerting/README.md）
+#
+# 部署：复制到 Prometheus rule_files 或按需合并到现有 group。
+
+groups:
+  - name: alphaengine_health
+    rules:
+      - alert: AlphaEngineStackUnhealthy
+        expr: alphaengine_health_ts_stack_ok == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AlphaEngine 全栈健康检查失败（TS /health ok!=1）"
+          description: |
+            检查 Python API、DB 或 TS→Python 链路。Runbook：docs/operations/HEALTH-RUNBOOK.md
+
+      - alert: AlphaEngineGatewayOnlyUp
+        expr: alphaengine_health_ts_gateway_ok == 1 and alphaengine_health_ts_stack_ok == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TS 网关存活但上游不健康（gateway_only_up）"
+          description: "常见于 Python API 宕机或 DB 不可用；Runbook 同 StackUnhealthy。"
+
+      - alert: AlphaEnginePythonDbDown
+        expr: alphaengine_health_python_db_ok == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Python /health 报告 db_ok=false"
+          description: "检查 DATABASE_URL / PG 连通与迁移。"
+
+      - alert: AlphaEnginePythonUpstreamUnhealthy
+        expr: >
+          alphaengine_health_python_reachable == 1
+          and alphaengine_health_python_upstream_ok == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Python /health 已到达但嵌套 ok!=true（或缺失）"
+          description: "对照 Python 进程日志与 /health 完整 JSON。"
+
+      - alert: AlphaEnginePythonUnreachable
+        expr: alphaengine_health_python_reachable == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TS 无法连上 Python /health"
+          description: "网络、进程或 PYTHON_API_BASE 配置。"
+
+      - alert: AlphaEnginePythonHealthMergeError
+        expr: alphaengine_health_python_merge_error == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TS /health 含 python_health_error（解析或 HTTP 错误）"
+          description: "查看 TS 日志与上游响应体。"
